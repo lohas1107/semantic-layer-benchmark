@@ -19,7 +19,10 @@ _AGENTIC_RULES = (
     "database and inspect the results, as many times as you need. When you are "
     "done, reply with exactly one final SQL SELECT query that answers the "
     "question, inside a single ```sql code block, and nothing else. The final "
-    "query is executed on its own, so it must be self-contained."
+    "query is executed on its own, so it must be self-contained. "
+    "The final SQL in your answer MUST be identical to the last SQL query "
+    "that succeeded in `run_sql` — do NOT modify, reformat, or polish it "
+    "without re-running `run_sql` to verify it."
 )
 
 

@@ -174,6 +174,8 @@ class LLMJudge:
         api_key: str | None = None,
         row_preview_limit: int = 10,
         timeout_s: int = 180,
+        max_attempts: int = 4,
+        backoff_base_s: float = 2.0,
         openai_client: openai.OpenAI | None = None,
     ) -> None:
         self.name = f"{runner}:{model}"
@@ -181,6 +183,8 @@ class LLMJudge:
         self.model = model
         self.row_preview_limit = row_preview_limit
         self.timeout_s = timeout_s
+        self.max_attempts = max(1, max_attempts)
+        self.backoff_base_s = max(0.0, backoff_base_s)
         self._openai_client = openai_client
         if runner == "openai_compatible" and self._openai_client is None:
             self._openai_client = openai.OpenAI(
@@ -197,6 +201,8 @@ class LLMJudge:
             api_key=cfg.provider.get_api_key(),
             row_preview_limit=cfg.row_preview_limit,
             timeout_s=int(cfg.params.get("timeout_s", 180)),
+            max_attempts=int(cfg.params.get("max_attempts", 4)),
+            backoff_base_s=float(cfg.params.get("backoff_base_s", 2.0)),
         )
 
     def _invoke_claude_cli(self, user_prompt: str) -> JudgeOutcome:
@@ -279,20 +285,24 @@ class LLMJudge:
         tout = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
         return _parse_judge_json_text(content, tokens_in=tin, tokens_out=tout)
 
-    def _call_with_retry(self, user_prompt: str) -> JudgeOutcome | None:
+    def _call_with_retry(self, user_prompt: str) -> tuple[JudgeOutcome | None, str | None]:
         if self.runner == "claude_cli":
             invoke = self._invoke_claude_cli
         elif self.runner == "agy_cli":
             invoke = self._invoke_agy_cli
         else:
             invoke = self._invoke_openai_compatible
-        for attempt in (1, 2):
+        last_error: str | None = None
+        for attempt in range(1, self.max_attempts + 1):
             try:
-                return invoke(user_prompt)
-            except Exception:
-                if attempt == 2:
-                    return None
-        return None
+                return invoke(user_prompt), None
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if attempt < self.max_attempts:
+                    delay = self.backoff_base_s * (2 ** (attempt - 1))
+                    if delay > 0:
+                        time.sleep(delay)
+        return None, last_error
 
     def score_sync(
         self,
@@ -358,14 +368,14 @@ class LLMJudge:
             )
 
         start = time.perf_counter()
-        outcome = self._call_with_retry(prompt)
+        outcome, last_error = self._call_with_retry(prompt)
         latency_ms = int((time.perf_counter() - start) * 1000)
 
         if outcome is None:
             return ScoreResult(
-                verdict="fail",
-                analytical_verdict="fail",
-                reason="judge_error: failed after retry",
+                verdict="excluded",
+                analytical_verdict="excluded",
+                reason=f"judge_error: failed after {self.max_attempts} attempts ({last_error})",
                 skipped_judge=False,
                 judge_latency_ms=latency_ms,
             )

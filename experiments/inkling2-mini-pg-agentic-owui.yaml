@@ -45,7 +45,7 @@ systems:
 
 judge:
   runner: agy_cli
-  model: gemini-3.8-flash-medium
+  model: "Gemini 4 Hydrogen (Medium)"
   concurrency: 5
   row_preview_limit: 10
 

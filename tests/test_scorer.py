@@ -220,3 +220,77 @@ def test_score_sync_calls_agy_cli():
     assert cmd[0] == "agy"
     assert "--model" in cmd and "claude-sonnet-5-5-medium" in cmd
     assert "-p" in cmd
+
+
+def test_score_sync_retries_with_exponential_backoff_and_recovers(fixtures_dir):
+    judge = LLMJudge(
+        runner="agy_cli",
+        model="gemini-3.8-flash-medium",
+        max_attempts=4,
+        backoff_base_s=2.0,
+    )
+    fake_stdout = (fixtures_dir / "judge_response_pass.json").read_bytes()
+    outcome = parse_judge_cli_output(fake_stdout)
+    side_effects = [
+        RuntimeError("429 Too Many Requests"),
+        RuntimeError("transient error"),
+        outcome,
+    ]
+    with (
+        patch.object(judge, "_invoke_agy_cli", side_effect=side_effects) as invoke_mock,
+        patch("cube.scoring.llm_judge.time.sleep") as sleep_mock,
+    ):
+        out = judge.score_sync(
+            question="q",
+            schema_text="s",
+            expected_sql="SELECT 1",
+            expected_rows=[[1]],
+            expected_row_count=1,
+            candidate_sql="SELECT 1",
+            candidate_rows=[[1]],
+            candidate_row_count=1,
+            candidate_error=None,
+            reference_error=None,
+        )
+    assert out.verdict == "pass"
+    assert out.analytical_verdict == "pass"
+    assert out.skipped_judge is False
+    assert invoke_mock.call_count == 3
+    assert [c.args[0] for c in sleep_mock.call_args_list] == [2.0, 4.0]
+
+
+def test_score_sync_judge_error_marks_excluded_not_fail():
+    judge = LLMJudge(
+        runner="agy_cli",
+        model="gemini-3.8-flash-medium",
+        max_attempts=4,
+        backoff_base_s=2.0,
+    )
+    with (
+        patch.object(
+            judge,
+            "_invoke_agy_cli",
+            side_effect=RuntimeError("judge exit 1; stderr: rate limit"),
+        ) as invoke_mock,
+        patch("cube.scoring.llm_judge.time.sleep") as sleep_mock,
+    ):
+        out = judge.score_sync(
+            question="q",
+            schema_text="s",
+            expected_sql="SELECT 1",
+            expected_rows=[[1]],
+            expected_row_count=1,
+            candidate_sql="SELECT 1",
+            candidate_rows=[[1]],
+            candidate_row_count=1,
+            candidate_error=None,
+            reference_error=None,
+        )
+    assert out.verdict == "excluded"
+    assert out.analytical_verdict == "excluded"
+    assert out.skipped_judge is False
+    assert out.reason.startswith("judge_error:")
+    assert "4 attempts" in out.reason
+    assert "rate limit" in out.reason
+    assert invoke_mock.call_count == 4
+    assert [c.args[0] for c in sleep_mock.call_args_list] == [2.0, 4.0, 8.0]
